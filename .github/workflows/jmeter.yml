@@ -28,38 +28,94 @@ jobs:
       - name: Prepare local test endpoint
         run: |
           mkdir -p mock-api
+
           python3 - <<'PY'
           import json
           import xml.etree.ElementTree as ET
 
           with open("mock-api/posts", "w") as f:
               json.dump([
-                  {"id": i, "userId": 1, "title": "Test Post",
-                   "body": "Sample post for performance testing"}
+                  {
+                      "id": i,
+                      "userId": 1,
+                      "title": "Test Post",
+                      "body": "Sample performance testing post"
+                  }
                   for i in range(1, 101)
               ], f)
 
           tree = ET.parse("tests/load_test.jmx")
-          for prop in tree.iter("stringProp"):
-              name = prop.get("name")
-              if name == "HTTPSampler.domain":
-                  prop.text = "127.0.0.1"
-              elif name == "HTTPSampler.protocol":
-                  prop.text = "http"
-              elif name == "HTTPSampler.port":
-                  prop.text = "8000"
-          tree.write("tests/ci_load_test.jmx", encoding="utf-8")
+
+          samplers = list(tree.iter("HTTPSamplerProxy"))
+          assert len(samplers) == 1, "Expected one HTTP sampler"
+
+          for sampler in samplers:
+              settings = {
+                  "HTTPSampler.domain": "127.0.0.1",
+                  "HTTPSampler.protocol": "http",
+                  "HTTPSampler.port": "8000",
+                  "HTTPSampler.path": "/posts",
+                  "HTTPSampler.method": "GET"
+              }
+
+              for name, value in settings.items():
+                  prop = sampler.find(
+                      f"stringProp[@name='{name}']"
+                  )
+
+                  if prop is None:
+                      prop = ET.SubElement(
+                          sampler, "stringProp", name=name
+                      )
+
+                  prop.text = value
+
+          tree.write(
+              "tests/ci_load_test.jmx",
+              encoding="utf-8"
+          )
+
+          print("Target configured: http://127.0.0.1:8000/posts")
           PY
-          python3 -m http.server 8000 --bind 127.0.0.1 --directory mock-api > server.log 2>&1 &
-          curl --retry 10 --retry-connrefused -fsS http://127.0.0.1:8000/posts > /dev/null
 
       - name: Run Performance Tests
         run: |
+          python3 -m http.server 8000 \
+            --bind 127.0.0.1 \
+            --directory mock-api > server.log 2>&1 &
+
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+          curl --retry 10 --retry-connrefused \
+            -fsS http://127.0.0.1:8000/posts > /dev/null
+
           mkdir -p results reports
+
           jmeter/bin/jmeter -n \
             -t tests/ci_load_test.jmx \
             -l results/results.jtl \
             -e -o reports/
+
+      - name: Validate Test Results
+        run: |
+          python3 - <<'PY'
+          import csv
+
+          with open("results/results.jtl") as f:
+              rows = list(csv.DictReader(f))
+
+          failed = [
+              row for row in rows
+              if row["success"].lower() != "true"
+          ]
+
+          print("Total requests:", len(rows))
+          print("Failed requests:", len(failed))
+
+          assert len(rows) == 500, "Unexpected sample count"
+          assert not failed, "Performance test contains failures"
+          PY
 
       - name: Upload HTML Report as Artifact
         uses: actions/upload-artifact@v4
